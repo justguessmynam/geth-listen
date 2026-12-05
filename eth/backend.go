@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"os"
 	"runtime"
 	"sync"
 	"time"
@@ -99,9 +100,10 @@ type Ethereum struct {
 	localTxTracker *locals.TxTracker
 	blockchain     *core.BlockChain
 
-	handler *handler
-	discmix *enode.FairMix
-	dropper *dropper
+	handler   *handler
+	txLogFile *os.File
+	discmix   *enode.FairMix
+	dropper   *dropper
 
 	// DB interfaces
 	chainDb ethdb.Database // Block chain database
@@ -350,6 +352,10 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 
 	// Permit the downloader to use the trie cache allowance during fast sync
 	cacheLimit := options.TrieCleanLimit + options.TrieDirtyLimit + options.SnapshotLimit
+	eth.txLogFile, err = os.OpenFile(stack.ResolvePath("tx-listener.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("open transaction listener log: %w", err)
+	}
 	if eth.handler, err = newHandler(&handlerConfig{
 		NodeID:           eth.p2pServer.Self().ID(),
 		Database:         chainDb,
@@ -362,7 +368,9 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		RequiredBlocks:   config.RequiredBlocks,
 		SnapV2:           config.SnapV2,
 		FetchProbability: config.BlobPool.FetchProbability,
+		TxLogger:         log.NewLogger(log.JSONHandler(eth.txLogFile)),
 	}); err != nil {
+		eth.txLogFile.Close()
 		return nil, err
 	}
 
@@ -612,6 +620,9 @@ func (s *Ethereum) Stop() error {
 	s.dropper.Stop()
 	s.handler.txTracker.Stop()
 	s.handler.Stop()
+	if err := s.txLogFile.Close(); err != nil {
+		log.Error("Failed to close transaction listener log", "err", err)
+	}
 
 	// Then stop everything else.
 	ch := make(chan struct{})

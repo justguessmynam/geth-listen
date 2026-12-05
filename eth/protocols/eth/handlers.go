@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
@@ -607,15 +608,19 @@ func dispatchReceipts(requestId uint64, receiptLists []*ReceiptList, peer *Peer)
 func handleNewPooledTransactionHashes(backend Backend, msg Decoder, peer *Peer) error {
 	// New transaction announcement arrived, make sure we have
 	// a valid and fresh chain to handle them
-	if !backend.AcceptTxs() {
-		return nil
-	}
 	ann := new(NewPooledTransactionHashesPacket71)
 	if err := msg.Decode(ann); err != nil {
 		return err
 	}
 	if len(ann.Hashes) != len(ann.Types) || len(ann.Hashes) != len(ann.Sizes) {
 		return fmt.Errorf("NewPooledTransactionHashes: invalid len of fields in %v %v %v", len(ann.Hashes), len(ann.Types), len(ann.Sizes))
+	}
+	// Log announcements even while the node is still syncing.
+	for _, hash := range ann.Hashes {
+		logTransactionObservation(backend, peer, "NewPooledTransactionHashes", hash)
+	}
+	if !backend.AcceptTxs() {
+		return nil
 	}
 	// Schedule all the unknown hashes for retrieval
 	for _, hash := range ann.Hashes {
@@ -627,15 +632,19 @@ func handleNewPooledTransactionHashes(backend Backend, msg Decoder, peer *Peer) 
 func handleNewPooledTransactionHashes72(backend Backend, msg Decoder, peer *Peer) error {
 	// New transaction announcement arrived, make sure we have
 	// a valid and fresh chain to handle them
-	if !backend.AcceptTxs() {
-		return nil
-	}
 	ann := new(NewPooledTransactionHashesPacket72)
 	if err := msg.Decode(ann); err != nil {
 		return err
 	}
 	if len(ann.Hashes) != len(ann.Types) || len(ann.Hashes) != len(ann.Sizes) {
 		return fmt.Errorf("NewPooledTransactionHashes: invalid len of fields in %v %v %v", len(ann.Hashes), len(ann.Types), len(ann.Sizes))
+	}
+	// Log announcements even while the node is still syncing.
+	for _, hash := range ann.Hashes {
+		logTransactionObservation(backend, peer, "NewPooledTransactionHashes72", hash)
+	}
+	if !backend.AcceptTxs() {
+		return nil
 	}
 	// Schedule all the unknown hashes for retrieval
 	for _, hash := range ann.Hashes {
@@ -679,9 +688,6 @@ func answerGetPooledTransactions(backend Backend, query GetPooledTransactionsReq
 
 func handleTransactions(backend Backend, msg Decoder, peer *Peer) error {
 	// Transactions arrived, make sure we have a valid and fresh chain to handle them
-	if !backend.AcceptTxs() {
-		return nil
-	}
 	// Transactions can be processed, parse all of them and deliver to the pool
 	var txs TransactionsPacket
 	if err := msg.Decode(&txs); err != nil {
@@ -690,7 +696,34 @@ func handleTransactions(backend Backend, msg Decoder, peer *Peer) error {
 	if txs.Len() > maxTransactionAnnouncements {
 		return fmt.Errorf("too many transactions")
 	}
+	transactions, err := txs.Items()
+	if err != nil {
+		return fmt.Errorf("Transactions: %v", err)
+	}
+	for _, tx := range transactions {
+		if tx != nil {
+			logTransactionObservation(backend, peer, "Transactions", tx.Hash())
+		}
+	}
+	if !backend.AcceptTxs() {
+		return nil
+	}
 	return backend.Handle(peer, &txs)
+}
+
+func logTransactionObservation(backend Backend, peer *Peer, messageType string, hash common.Hash) {
+	logger, ok := backend.(interface{ TxLogger() log.Logger })
+	if !ok || logger.TxLogger() == nil {
+		return
+	}
+	logger.TxLogger().Info("tx_observed",
+		"timestamp", time.Now().Format(time.RFC3339Nano),
+		"message_type", messageType,
+		"peer_id", peer.ID(),
+		"peer_ip", peer.Node().IP().String(),
+		"tx_hash", hash,
+		"rtt_ms", peer.RTT().Milliseconds(),
+	)
 }
 
 func handlePooledTransactions(backend Backend, msg Decoder, peer *Peer) error {

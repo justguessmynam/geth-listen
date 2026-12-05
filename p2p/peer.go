@@ -23,6 +23,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common/mclock"
@@ -114,6 +115,8 @@ type Peer struct {
 	closed   chan struct{}
 	pingRecv chan struct{}
 	disc     chan DiscReason
+	lastPing atomic.Int64
+	lastRTT  atomic.Int64
 
 	// events receives message send / receive events if set
 	events   *event.Feed
@@ -334,6 +337,7 @@ func (p *Peer) pingLoop() {
 	for {
 		select {
 		case <-ping.C:
+			p.lastPing.Store(time.Now().UnixNano())
 			if err := SendItems(p.rw, pingMsg); err != nil {
 				p.protoErr <- err
 				return
@@ -367,6 +371,11 @@ func (p *Peer) readLoop(errc chan<- error) {
 
 func (p *Peer) handle(msg Msg) error {
 	switch {
+	case msg.Code == pongMsg:
+		if sent := p.lastPing.Swap(0); sent != 0 {
+			p.lastRTT.Store(time.Now().UnixNano() - sent)
+		}
+		return msg.Discard()
 	case msg.Code == pingMsg:
 		msg.Discard()
 		select {
@@ -399,6 +408,11 @@ func (p *Peer) handle(msg Msg) error {
 		}
 	}
 	return nil
+}
+
+// RTT returns the most recently measured round-trip time to the peer.
+func (p *Peer) RTT() time.Duration {
+	return time.Duration(p.lastRTT.Load())
 }
 
 // decodeDisconnectMessage decodes the payload of discMsg.

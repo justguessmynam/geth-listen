@@ -45,6 +45,7 @@ profile.cov
 tests/spec-tests/
 
 # binaries
+*.exe
 cmd/abidump/abidump
 cmd/abigen/abigen
 cmd/blsync/blsync

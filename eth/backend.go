@@ -99,9 +99,10 @@ type Ethereum struct {
 	localTxTracker *locals.TxTracker
 	blockchain     *core.BlockChain
 
-	handler *handler
-	discmix *enode.FairMix
-	dropper *dropper
+	handler       *handler
+	txSendLogPath string
+	discmix       *enode.FairMix
+	dropper       *dropper
 
 	// DB interfaces
 	chainDb ethdb.Database // Block chain database
@@ -206,6 +207,7 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		networkID:       networkID,
 		gasPrice:        config.Miner.GasPrice,
 		p2pServer:       stack.Server(),
+		txSendLogPath:   stack.ResolvePath("tx-sender.log"),
 		discmix:         enode.NewFairMix(discmixTimeout),
 		shutdownTracker: shutdowncheck.NewShutdownTracker(chainDb),
 		fmHeadEventCh:   make(chan core.ChainEvent, 10),

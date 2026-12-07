@@ -146,6 +146,9 @@ type dialConfig struct {
 	log            log.Logger
 	clock          mclock.Clock
 	rand           *mrand.Rand
+	probeMode      bool
+	probeTargets   int
+	probeDone      chan<- struct{}
 }
 
 func (cfg dialConfig) withDefaults() dialConfig {
@@ -254,6 +257,21 @@ func (d *dialScheduler) loop(it enode.Iterator) {
 	var (
 		nodesCh chan *enode.Node
 	)
+	probeCompleted := 0
+	probeCompleteNotified := false
+	notifyProbeComplete := func() {
+		if d.probeMode && !probeCompleteNotified && probeCompleted >= d.probeTargets {
+			probeCompleteNotified = true
+			if d.probeDone != nil {
+				d.probeDone <- struct{}{}
+			}
+		}
+	}
+	completeProbeTarget := func() {
+		probeCompleted++
+		notifyProbeComplete()
+	}
+	notifyProbeComplete()
 
 loop:
 	for {
@@ -281,6 +299,9 @@ loop:
 			delete(d.dialing, id)
 			d.updateStaticPool(id)
 			d.doneSinceLastLog++
+			if d.probeMode && task.isStatic() {
+				completeProbeTarget()
+			}
 
 		case c := <-d.addPeerCh:
 			if c.is(dynDialedConn) || c.is(staticDialedConn) {
@@ -320,8 +341,11 @@ loop:
 			}
 			task := newDialTask(node, staticDialedConn)
 			d.static[id] = task
-			if d.checkDial(node) == nil {
+			if err := d.checkDial(node); err == nil {
 				d.addToStaticPool(task)
+			} else if d.probeMode {
+				d.log.Info("node offline", "stage", "scheduler", "id", id, "ip", node.IPAddr(), "tcp", node.TCP(), "err", err)
+				completeProbeTarget()
 			}
 
 		case node := <-d.remStaticCh:
@@ -441,6 +465,9 @@ func (d *dialScheduler) checkDial(n *enode.Node) error {
 func (d *dialScheduler) startStaticDials(n int) (started int) {
 	for started = 0; started < n && len(d.staticPool) > 0; started++ {
 		idx := d.rand.Intn(len(d.staticPool))
+		if d.probeMode {
+			idx = 0
+		}
 		task := d.staticPool[idx]
 		d.startDial(task)
 		d.removeFromStaticPool(idx)
@@ -450,6 +477,9 @@ func (d *dialScheduler) startStaticDials(n int) (started int) {
 
 // updateStaticPool attempts to move the given static dial back into staticPool.
 func (d *dialScheduler) updateStaticPool(id enode.ID) {
+	if d.probeMode {
+		return
+	}
 	task, ok := d.static[id]
 	if ok && task.staticPoolIndex < 0 && d.checkDial(task.dest()) == nil {
 		d.addToStaticPool(task)
@@ -595,6 +625,10 @@ func (t *dialTask) run(d *dialScheduler) {
 		// Try resolving node ID through the DHT if there is no IP address.
 		if !t.dest().IPAddr().IsValid() {
 			if !t.resolve(d) {
+				if d.probeMode {
+					node := t.dest()
+					d.log.Info("node offline", "stage", "discovery-resolve", "id", node.ID(), "err", "no endpoint resolved")
+				}
 				return // DHT resolve failed, skip dial.
 			}
 		}
@@ -604,7 +638,7 @@ func (t *dialTask) run(d *dialScheduler) {
 	if err != nil {
 		// For static nodes, resolve one more time if dialing fails.
 		var dialErr *dialError
-		if errors.As(err, &dialErr) && t.isStatic() {
+		if errors.As(err, &dialErr) && t.isStatic() && !d.probeMode {
 			if t.resolve(d) {
 				t.dial(d, t.dest())
 			}
@@ -659,6 +693,9 @@ func (t *dialTask) dial(d *dialScheduler, dest *enode.Node) error {
 	if err != nil {
 		addr, _ := dest.TCPEndpoint()
 		d.log.Trace("Dial error", "id", dest.ID(), "addr", addr, "conn", t.flags, "err", cleanupDialErr(err))
+		if d.probeMode && t.isStatic() {
+			d.log.Info("node offline", "stage", "tcp", "id", dest.ID(), "ip", dest.IPAddr(), "tcp", dest.TCP(), "err", cleanupDialErr(err))
+		}
 		dialConnectionError.Mark(1)
 		return &dialError{err}
 	}

@@ -61,7 +61,15 @@ func (p *Peer) Handshake(networkID uint64, chain forkid.Blockchain, rangeMsg Blo
 		errc <- p.readStatus(networkID, &status, genesis.Hash(), forkFilter)
 	}()
 
-	return waitForHandshake(errc, p)
+	err := waitForHandshake(errc, p)
+	if p.ProbeMode() {
+		if err != nil {
+			p.Log().Info("node eth handshake", "status", "failed", "network_id", networkID, "protocol_version", p.version, "client_name", p.Fullname(), "err", err)
+		} else {
+			p.Log().Info("node eth handshake", "status", "success", "network_id", status.NetworkID, "protocol_version", status.ProtocolVersion, "genesis", status.Genesis, "fork_id", status.ForkID, "earliest_block", status.EarliestBlock, "latest_block", status.LatestBlock, "latest_block_hash", status.LatestBlockHash, "client_name", p.Fullname())
+		}
+	}
+	return err
 }
 
 func (p *Peer) readStatus(networkID uint64, status *StatusPacket, genesis common.Hash, forkFilter forkid.Filter) error {

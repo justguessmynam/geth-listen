@@ -90,12 +90,14 @@ type Server struct {
 	peerFeed     event.Feed
 	log          log.Logger
 
-	nodedb    *enode.DB
-	localnode *enode.LocalNode
-	discv4    *discover.UDPv4
-	discv5    *discover.UDPv5
-	discmix   *enode.FairMix
-	dialsched *dialScheduler
+	nodedb           *enode.DB
+	localnode        *enode.LocalNode
+	discv4           *discover.UDPv4
+	discv5           *discover.UDPv5
+	discmix          *enode.FairMix
+	dialsched        *dialScheduler
+	probeDone        chan struct{}
+	probeTargetCount int
 
 	// This is read by the NAT port mapping loop.
 	portMappingRegister chan *portMapping
@@ -141,6 +143,7 @@ type conn struct {
 	cont  chan error // The run loop uses cont to signal errors to SetupConn.
 	caps  []Cap      // valid after the protocol handshake
 	name  string     // valid after the protocol handshake
+	probe bool       // this connection is part of a static-node probe
 }
 
 type transport interface {
@@ -338,6 +341,17 @@ func (srv *Server) Start() (err error) {
 	if srv.running {
 		return errors.New("server already running")
 	}
+	if srv.ProbeMode {
+		if !srv.NoDiscovery || srv.NoDial {
+			return errors.New("probe mode requires discovery disabled and dialing enabled")
+		}
+		if len(srv.StaticNodes) == 0 {
+			return errors.New("probe mode requires static nodes")
+		}
+		if srv.MaxPeers == 0 {
+			return errors.New("probe mode requires a positive maxpeers setting")
+		}
+	}
 	srv.running = true
 	srv.log = srv.Logger
 	if srv.log == nil {
@@ -498,6 +512,14 @@ func (srv *Server) setupDiscovery() error {
 }
 
 func (srv *Server) setupDialScheduler() {
+	probeTargets := make(map[enode.ID]struct{})
+	if srv.ProbeMode {
+		srv.probeDone = make(chan struct{}, 1)
+		for _, node := range srv.StaticNodes {
+			probeTargets[node.ID()] = struct{}{}
+		}
+		srv.probeTargetCount = len(probeTargets)
+	}
 	config := dialConfig{
 		self:           srv.localnode.ID(),
 		maxDialPeers:   srv.MaxDialedConns(),
@@ -506,6 +528,9 @@ func (srv *Server) setupDialScheduler() {
 		netRestrict:    srv.NetRestrict,
 		dialer:         srv.Dialer,
 		clock:          srv.clock,
+		probeMode:      srv.ProbeMode,
+		probeTargets:   len(probeTargets),
+		probeDone:      srv.probeDone,
 	}
 	if srv.discv4 != nil {
 		config.resolver = srv.discv4
@@ -613,10 +638,32 @@ func (srv *Server) run() {
 	defer srv.dialsched.stop()
 
 	var (
-		peers        = make(map[enode.ID]*Peer)
-		inboundCount = 0
-		trusted      = make(map[enode.ID]bool, len(srv.TrustedNodes))
+		peers               = make(map[enode.ID]*Peer)
+		inboundCount        = 0
+		trusted             = make(map[enode.ID]bool, len(srv.TrustedNodes))
+		probeSweepDone      bool
+		probeCompleteLogged bool
+		probeDisconnecting  = make(map[enode.ID]bool)
+		probeTicker         *time.Ticker
+		probeTick           <-chan time.Time
 	)
+	if srv.ProbeMode {
+		probeTicker = time.NewTicker(time.Second)
+		probeTick = probeTicker.C
+		defer probeTicker.Stop()
+	}
+	maybeCompleteProbe := func() {
+		if !srv.ProbeMode || !probeSweepDone || probeCompleteLogged {
+			return
+		}
+		for _, peer := range peers {
+			if peer.StaticDialed() {
+				return
+			}
+		}
+		probeCompleteLogged = true
+		srv.log.Info("node probe complete", "targets", srv.probeTargetCount)
+	}
 	// Put trusted nodes into a map to speed up checks.
 	// Trusted peers are loaded on startup or added via AddTrustedPeer RPC.
 	for _, n := range srv.TrustedNodes {
@@ -629,6 +676,21 @@ running:
 		case <-srv.quit:
 			// The server was stopped. Run the cleanup logic.
 			break running
+
+		case <-srv.probeDone:
+			probeSweepDone = true
+			maybeCompleteProbe()
+
+		case <-probeTick:
+			for id, peer := range peers {
+				if peer.StaticDialed() && !probeDisconnecting[id] && time.Duration(peer.Lifetime()) >= time.Minute {
+					duration := common.PrettyDuration(peer.Lifetime())
+					srv.log.Info("remove connected", "ip", peer.Node().IP().String(), "id", peer.ID(), "duration", duration, "enr", peer.Info().ENR)
+					probeDisconnecting[id] = true
+					peer.Disconnect(DiscSelf)
+				}
+			}
+			maybeCompleteProbe()
 
 		case n := <-srv.addtrusted:
 			// This channel is used by AddTrustedPeer to add a node
@@ -692,6 +754,7 @@ running:
 			// A peer disconnected.
 			d := common.PrettyDuration(mclock.Now() - pd.created)
 			delete(peers, pd.ID())
+			delete(probeDisconnecting, pd.ID())
 			srv.log.Debug("Removing p2p peer", "peercount", len(peers), "id", pd.ID(), "duration", d, "req", pd.requested, "err", pd.err)
 			srv.dialsched.peerRemoved(pd.rw)
 			if pd.Inbound() {
@@ -701,6 +764,7 @@ running:
 				activeOutboundPeerGauge.Dec(1)
 			}
 			activePeerGauge.Dec(1)
+			maybeCompleteProbe()
 		}
 	}
 
@@ -846,7 +910,7 @@ func (srv *Server) checkInboundConn(remoteIP netip.Addr) error {
 // as a peer. It returns when the connection has been added as a peer
 // or the handshakes have failed.
 func (srv *Server) SetupConn(fd net.Conn, flags connFlag, dialDest *enode.Node) error {
-	c := &conn{fd: fd, flags: flags, cont: make(chan error)}
+	c := &conn{fd: fd, flags: flags, cont: make(chan error), probe: srv.ProbeMode && flags&staticDialedConn != 0}
 	defer func() {
 		if c.is(inboundConn) && c.node != nil {
 			srv.dialsched.inboundCompleted(c.node.ID())
@@ -893,7 +957,13 @@ func (srv *Server) setupConn(c *conn, dialDest *enode.Node) error {
 	remotePubkey, err := c.doEncHandshake(srv.PrivateKey)
 	if err != nil {
 		srv.log.Trace("Failed RLPx handshake", "addr", c.fd.RemoteAddr(), "conn", c.flags, "err", err)
+		if srv.ProbeMode && dialDest != nil {
+			srv.log.Info("node offline", "stage", "rlpx", "id", dialDest.ID(), "ip", dialDest.IPAddr(), "tcp", dialDest.TCP(), "err", err)
+		}
 		return fmt.Errorf("%w: %v", errEncHandshakeError, err)
+	}
+	if srv.ProbeMode && dialDest != nil {
+		srv.log.Info("node rlpx handshake", "id", dialDest.ID(), "ip", dialDest.IPAddr(), "tcp", dialDest.TCP(), "public_key", hex.EncodeToString(crypto.FromECDSAPub(remotePubkey)))
 	}
 	if dialDest != nil {
 		c.node = dialDest
@@ -904,6 +974,9 @@ func (srv *Server) setupConn(c *conn, dialDest *enode.Node) error {
 	err = srv.checkpoint(c, srv.checkpointPostHandshake)
 	if err != nil {
 		clog.Trace("Rejected peer", "err", err)
+		if srv.ProbeMode && dialDest != nil {
+			srv.log.Info("node offline", "stage", "p2p-admission", "id", dialDest.ID(), "ip", dialDest.IPAddr(), "tcp", dialDest.TCP(), "err", err)
+		}
 		return err
 	}
 
@@ -911,17 +984,29 @@ func (srv *Server) setupConn(c *conn, dialDest *enode.Node) error {
 	phs, err := c.doProtoHandshake(srv.ourHandshake)
 	if err != nil {
 		clog.Trace("Failed p2p handshake", "err", err)
+		if srv.ProbeMode && dialDest != nil {
+			srv.log.Info("node offline", "stage", "devp2p", "id", dialDest.ID(), "ip", dialDest.IPAddr(), "tcp", dialDest.TCP(), "err", err)
+		}
 		return &protoHandshakeError{err: err}
 	}
 	if id := c.node.ID(); !bytes.Equal(crypto.Keccak256(phs.ID), id[:]) {
 		clog.Trace("Wrong devp2p handshake identity", "phsid", hex.EncodeToString(phs.ID))
+		if srv.ProbeMode && dialDest != nil {
+			srv.log.Info("node offline", "stage", "devp2p-identity", "id", dialDest.ID(), "ip", dialDest.IPAddr(), "tcp", dialDest.TCP())
+		}
 		return DiscUnexpectedIdentity
 	}
 	c.caps, c.name = phs.Caps, phs.Name
 	err = srv.checkpoint(c, srv.checkpointAddPeer)
 	if err != nil {
 		clog.Trace("Rejected peer", "err", err)
+		if srv.ProbeMode && dialDest != nil {
+			srv.log.Info("node offline", "stage", "p2p-admission", "id", dialDest.ID(), "ip", dialDest.IPAddr(), "tcp", dialDest.TCP(), "err", err)
+		}
 		return err
+	}
+	if srv.ProbeMode && dialDest != nil {
+		srv.log.Info("node online", "id", c.node.ID(), "ip", c.node.IPAddr(), "tcp", c.node.TCP(), "enode", c.node.URLv4(), "enr", c.node.String(), "public_key", hex.EncodeToString(crypto.FromECDSAPub(remotePubkey)), "capabilities", c.caps, "client_name", c.name, "p2p_version", phs.Version)
 	}
 
 	return nil

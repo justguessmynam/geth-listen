@@ -26,6 +26,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 		Name             string `toml:"-"`
 		BootstrapNodes   []*enode.Node
 		BootstrapNodesV5 []*enode.Node `toml:",omitempty"`
+		ProbeMode        bool          `toml:",omitempty"`
 		StaticNodes      []*enode.Node
 		TrustedNodes     []*enode.Node
 		NetRestrict      *netutil.Netlist `toml:",omitempty"`
@@ -50,6 +51,7 @@ func (c Config) MarshalTOML() (interface{}, error) {
 	enc.Name = c.Name
 	enc.BootstrapNodes = c.BootstrapNodes
 	enc.BootstrapNodesV5 = c.BootstrapNodesV5
+	enc.ProbeMode = c.ProbeMode
 	enc.StaticNodes = c.StaticNodes
 	enc.TrustedNodes = c.TrustedNodes
 	enc.NetRestrict = c.NetRestrict
@@ -78,6 +80,7 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 		Name             *string `toml:"-"`
 		BootstrapNodes   []*enode.Node
 		BootstrapNodesV5 []*enode.Node `toml:",omitempty"`
+		ProbeMode        *bool         `toml:",omitempty"`
 		StaticNodes      []*enode.Node
 		TrustedNodes     []*enode.Node
 		NetRestrict      *netutil.Netlist `toml:",omitempty"`
@@ -124,6 +127,9 @@ func (c *Config) UnmarshalTOML(unmarshal func(interface{}) error) error {
 	}
 	if dec.BootstrapNodesV5 != nil {
 		c.BootstrapNodesV5 = dec.BootstrapNodesV5
+	}
+	if dec.ProbeMode != nil {
+		c.ProbeMode = *dec.ProbeMode
 	}
 	if dec.StaticNodes != nil {
 		c.StaticNodes = dec.StaticNodes

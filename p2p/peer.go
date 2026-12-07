@@ -114,6 +114,7 @@ type Peer struct {
 	closed   chan struct{}
 	pingRecv chan struct{}
 	disc     chan DiscReason
+	probe    bool
 
 	// events receives message send / receive events if set
 	events   *event.Feed
@@ -248,10 +249,16 @@ func (p *Peer) Lifetime() mclock.AbsTime {
 	return mclock.Now() - p.created
 }
 
+// ProbeMode reports whether the peer was connected as a static-node probe target.
+func (p *Peer) ProbeMode() bool {
+	return p.probe
+}
+
 func newPeer(log log.Logger, conn *conn, protocols []Protocol) *Peer {
 	protomap := matchProtocols(protocols, conn.caps, conn)
 	p := &Peer{
 		rw:       conn,
+		probe:    conn.probe,
 		running:  protomap,
 		created:  mclock.Now(),
 		disc:     make(chan DiscReason),

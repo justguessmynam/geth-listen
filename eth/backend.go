@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"math"
 	"math/big"
-	"os"
 	"runtime"
 	"sync"
 	"time"
@@ -100,10 +99,10 @@ type Ethereum struct {
 	localTxTracker *locals.TxTracker
 	blockchain     *core.BlockChain
 
-	handler   *handler
-	txLogFile *os.File
-	discmix   *enode.FairMix
-	dropper   *dropper
+	handler       *handler
+	listenSession *listenSession
+	discmix       *enode.FairMix
+	dropper       *dropper
 
 	// DB interfaces
 	chainDb ethdb.Database // Block chain database
@@ -352,10 +351,7 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 
 	// Permit the downloader to use the trie cache allowance during fast sync
 	cacheLimit := options.TrieCleanLimit + options.TrieDirtyLimit + options.SnapshotLimit
-	eth.txLogFile, err = os.OpenFile(stack.ResolvePath("tx-listener.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-	if err != nil {
-		return nil, fmt.Errorf("open transaction listener log: %w", err)
-	}
+	eth.listenSession = newListenSession(stack.ResolvePath(""))
 	if eth.handler, err = newHandler(&handlerConfig{
 		NodeID:           eth.p2pServer.Self().ID(),
 		Database:         chainDb,
@@ -368,9 +364,8 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		RequiredBlocks:   config.RequiredBlocks,
 		SnapV2:           config.SnapV2,
 		FetchProbability: config.BlobPool.FetchProbability,
-		TxLogger:         log.NewLogger(log.JSONHandler(eth.txLogFile)),
+		TxLogger:         eth.listenSession.Logger,
 	}); err != nil {
-		eth.txLogFile.Close()
 		return nil, err
 	}
 
@@ -433,6 +428,9 @@ func (s *Ethereum) APIs() []rpc.API {
 		}, {
 			Namespace: "admin",
 			Service:   NewAdminAPI(s),
+		}, {
+			Namespace: "listen",
+			Service:   &ListenAPI{eth: s},
 		}, {
 			Namespace: "debug",
 			Service:   NewDebugAPI(s),
@@ -620,8 +618,8 @@ func (s *Ethereum) Stop() error {
 	s.dropper.Stop()
 	s.handler.txTracker.Stop()
 	s.handler.Stop()
-	if err := s.txLogFile.Close(); err != nil {
-		log.Error("Failed to close transaction listener log", "err", err)
+	if err := s.listenSession.stop(s.handler.peerSnapshot()); err != nil {
+		log.Error("Failed to close listen session log", "err", err)
 	}
 
 	// Then stop everything else.

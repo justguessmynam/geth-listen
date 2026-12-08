@@ -712,11 +712,16 @@ func handleTransactions(backend Backend, msg Decoder, peer *Peer) error {
 }
 
 func logTransactionObservation(backend Backend, peer *Peer, messageType string, hash common.Hash) {
-	logger, ok := backend.(interface{ TxLogger() log.Logger })
-	if !ok || logger.TxLogger() == nil {
+	src, ok := backend.(interface{ TxLogger() log.Logger })
+	if !ok {
 		return
 	}
-	logger.TxLogger().Info("tx_observed",
+	// Fetch once: the session may be closed between two calls.
+	logger := src.TxLogger()
+	if logger == nil {
+		return
+	}
+	logger.Info("tx_observed",
 		"timestamp", time.Now().Format(time.RFC3339Nano),
 		"message_type", messageType,
 		"peer_id", peer.ID(),

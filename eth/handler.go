@@ -127,7 +127,7 @@ type handlerConfig struct {
 	RequiredBlocks   map[uint64]common.Hash // Hard coded map of required block hashes for sync challenges
 	SnapV2           *bool                  // Snap/2 state syncer: on, off, or nil for automatic
 	FetchProbability uint64                 // Full blob fetch probability for sparse blobpool (blobFetcher)
-	TxLogger         log.Logger             // Dedicated logger for transaction observations
+	TxLogger         func() log.Logger      // Returns the logger of the open listen session, or nil
 }
 
 // snapV2AutoDelay is how long Amsterdam must have been active before the snap/2
@@ -162,7 +162,7 @@ func resolveSnapV2(explicit *bool, config *params.ChainConfig, db ethdb.Database
 
 type handler struct {
 	nodeID    enode.ID
-	txLogger  log.Logger
+	txLogger  func() log.Logger
 	networkID uint64
 	synced    atomic.Bool // Flag whether we're considered synchronised (enables transaction processing)
 

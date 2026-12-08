@@ -22,6 +22,7 @@ var Modules = map[string]string{
 	"clique": CliqueJs,
 	"debug":  DebugJs,
 	"eth":    EthJs,
+	"listen": ListenJs,
 	"miner":  MinerJs,
 	"net":    NetJs,
 	"rpc":    RpcJs,
@@ -120,6 +121,16 @@ web3._extend({
 			name: 'importChain',
 			call: 'admin_importChain',
 			params: 1
+		}),
+		new web3._extend.Method({
+			name: 'startListen',
+			call: 'admin_startListen',
+			params: 1
+		}),
+		new web3._extend.Method({
+			name: 'stopListen',
+			call: 'admin_stopListen',
+			params: 0
 		}),
 		new web3._extend.Method({
 			name: 'sleepBlocks',
@@ -683,6 +694,20 @@ web3._extend({
 			getter: 'net_version'
 		}),
 	]
+});
+`
+
+const ListenJs = `
+web3._extend({
+	property: 'listen',
+	methods: [
+		new web3._extend.Method({
+			name: 'isPeer',
+			call: 'listen_isPeer',
+			params: 1
+		}),
+	],
+	properties: []
 });
 `
 
